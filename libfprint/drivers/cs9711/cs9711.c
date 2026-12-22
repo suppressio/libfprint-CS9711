@@ -33,6 +33,14 @@ G_DEFINE_TYPE (FpDeviceCs9711, fpi_device_cs9711, FP_TYPE_IMAGE_DEVICE)
 #define CS9711_DEFAULT_WAIT_TIMEOUT 300
 #define CS9711_DEFAULT_RESET_SLEEP  250
 
+/* How long the finger-wait image read may stay pending before the scan is
+ * reset and re-armed (see m_scan_capture_join). The reader firmware lets an
+ * armed-but-ignored scan mode expire by itself: INIT still answers, but no
+ * finger press ever produces an image again until a RESET re-arms it.
+ * Re-arming well below that expiry keeps the sensor live for operations that
+ * wait for a long time (the lock screen keeps the verify armed for hours). */
+#define CS9711_SCAN_FINGER_TIMEOUT 15000
+
 /* A stale image left queued on the bulk IN endpoint (e.g. after a cancelled
  * scan, see m_scan_complete) is read where the 8-byte status reply is
  * expected. An image is two blocks, CS9711_FP_RECV_LEN_1 then
@@ -90,6 +98,22 @@ cs9711_init_should_resend (const GError *error,
 {
   return drain_reads_done > 0 && !already_resent &&
          g_error_matches (error, G_USB_DEVICE_ERROR, G_USB_DEVICE_ERROR_TIMED_OUT);
+}
+
+/** Decide what an expired finger-wait read means for the running scan.
+ *  While the operation stays active (the lock screen keeps the verify armed
+ *  for hours) the scan is reset and started over, because the reader firmware
+ *  stops delivering images for an armed scan it considers expired.
+ *  Cancellation or deactivation must still end the scan, and any other error
+ *  fails it as before. */
+gboolean
+cs9711_scan_timeout_should_rearm (const GError *error,
+                                  gboolean      deactivating)
+{
+  if (deactivating)
+    return FALSE;
+
+  return g_error_matches (error, G_USB_DEVICE_ERROR, G_USB_DEVICE_ERROR_TIMED_OUT);
 }
 
 /** Asynchroneous USB bulk write OUT helper, user_data of the callback is the command type.
@@ -363,6 +387,9 @@ enum {
 static const gpointer M_SCAN_READ_CB_BULK_UD_FIRST_BLOCK = (gpointer)1;
 static const gpointer M_SCAN_READ_CB_BULK_UD_SECOND_BLOCK = (gpointer)2;
 
+/* Defined after m_scan_complete, needed by m_scan_abort_reset_cb to re-arm. */
+static void cs9711_start_scan (FpImageDevice *image_device);
+
 /* The image read has to be queued before the scan command is sent, so both are
  * in flight together. Only move on once both completed, so that the ssm is never
  * freed while one of them can still call back into it. */
@@ -375,7 +402,7 @@ m_scan_capture_join (FpiSsm *ssm, FpDeviceCs9711 *self, GError *error)
         g_error_free (error);
       else
         self->scan_error = error;
-      /* The image read has no timeout, make sure it ends too */
+      /* Make sure the other in-flight transfer ends too */
       g_cancellable_cancel (self->scan_cancellable);
     }
 
@@ -383,9 +410,30 @@ m_scan_capture_join (FpiSsm *ssm, FpDeviceCs9711 *self, GError *error)
     return;
 
   if (self->scan_error)
-    fpi_ssm_mark_failed (ssm, g_steal_pointer (&self->scan_error));
+    {
+      /* The finger never came and the wait expired (or the scan command did):
+       * the reader firmware stops delivering images for an armed scan mode it
+       * considers expired, so the reset sent by m_scan_complete re-arms it and
+       * the capture starts over while the operation is still active. There is
+       * no re-arm limit: the lock screen keeps the verify armed for hours and
+       * libfprint's thermal model is disabled for this reader
+       * (temp_hot_seconds = -1). */
+      if (cs9711_scan_timeout_should_rearm (self->scan_error, self->deactivating))
+        {
+          fp_dbg ("Finger wait timed out, resetting and re-arming the scan");
+          g_clear_error (&self->scan_error);
+          self->scan_rearm = TRUE;
+          fpi_ssm_mark_completed (ssm);
+        }
+      else
+        {
+          fpi_ssm_mark_failed (ssm, g_steal_pointer (&self->scan_error));
+        }
+    }
   else
-    fpi_ssm_next_state (ssm);
+    {
+      fpi_ssm_next_state (ssm);
+    }
 }
 
 /* Read into FpDeviceCs9711->image_buffer if one of the two expected chunk sizes */
@@ -423,9 +471,13 @@ m_scan_read_cb_bulk (FpiUsbTransfer *transfer,
   if (error)
     {
       /* A cancelled read is the expected way a scan ends during deactivation,
-       * do not spam the log with an error for it. */
+       * do not spam the log with an error for it. The finger-wait read
+       * normally also ends in a timeout, decided in m_scan_capture_join. */
       if (g_error_matches (error, G_IO_ERROR, G_IO_ERROR_CANCELLED))
         fp_dbg ("Scan read cancelled");
+      else if (user_data == M_SCAN_READ_CB_BULK_UD_FIRST_BLOCK &&
+               g_error_matches (error, G_USB_DEVICE_ERROR, G_USB_DEVICE_ERROR_TIMED_OUT))
+        fp_dbg ("Finger wait timed out");
       else
         fp_err ("Read failed: %s, aborting", error->message);
     }
@@ -507,9 +559,11 @@ m_scan_state (FpiSsm *ssm, FpDevice *_dev)
       break;
 
     case M_SCAN_START_CAPTURE:
-      /* The read waits for a finger, no timeout. Both end in m_scan_capture_join. */
+      /* The read waits for the finger with a limited timeout; on expiry the
+       * capture is reset and re-armed, see m_scan_capture_join. Both end in
+       * m_scan_capture_join. */
       self->scan_pending = 2;
-      usb_read_in (_dev, ssm, CS9711_FP_RECV_LEN_1, FALSE, 0, self->scan_cancellable, m_scan_read_cb_bulk, M_SCAN_READ_CB_BULK_UD_FIRST_BLOCK);
+      usb_read_in (_dev, ssm, CS9711_FP_RECV_LEN_1, FALSE, CS9711_SCAN_FINGER_TIMEOUT, self->scan_cancellable, m_scan_read_cb_bulk, M_SCAN_READ_CB_BULK_UD_FIRST_BLOCK);
       usb_send_out (_dev, ssm, CS9711_FP_CMD_TYPE_SCAN, m_scan_send_scan_cb);
       break;
 
@@ -563,17 +617,43 @@ m_scan_abort_reset_cb (FpiUsbTransfer *transfer,
                        GError         *error)
 {
   FpDeviceCs9711 *self = FPI_DEVICE_CS9711 (dev);
+  gboolean deactivating = self->deactivating;
 
   if (error)
     {
       g_warning ("Error while resetting aborted scan: %s", error->message);
-      g_error_free (error);
     }
   else
     fp_dbg ("Reset reader after aborted scan");
 
   self->needs_reset = FALSE;
+
+  /* A failed reset is fatal for a re-arm: the reader is in an unknown state
+   * (possibly still in the expired scan mode), so arming the scan again would
+   * never deliver an image. Fail the operation with the reset error, the next
+   * activation starts from a fresh INIT. During deactivation the error stays
+   * non-fatal: the scan was stopped on purpose and the interface is about to
+   * close. */
+  if (error && !deactivating && self->scan_rearm)
+    {
+      self->scan_rearm = FALSE;
+      m_scan_finish (dev, error);
+      return;
+    }
+  if (error)
+    g_error_free (error);
+
   m_scan_finish (dev, g_steal_pointer (&self->scan_error));
+
+  /* The finger never arrived and the operation is still active: arm the scan
+   * again (see m_scan_capture_join). A deactivation that raced with the reset
+   * was completed by m_scan_finish and must not restart the capture. */
+  if (self->scan_rearm && !deactivating)
+    {
+      self->scan_rearm = FALSE;
+      fp_dbg ("Re-arming scan after finger-wait timeout");
+      cs9711_start_scan (FP_IMAGE_DEVICE (dev));
+    }
 }
 
 /* Complete scan sequential state machine */
@@ -599,6 +679,23 @@ m_scan_complete (FpiSsm *ssm, FpDevice *dev, GError *error)
     }
 
   m_scan_finish (dev, error);
+}
+
+/* Start a capture operation: fresh cancellable and scan ssm. Also used to
+ * re-arm the scan after a finger-wait timeout (m_scan_abort_reset_cb). */
+static void
+cs9711_start_scan (FpImageDevice *image_device)
+{
+  FpDeviceCs9711 *self = FPI_DEVICE_CS9711 (image_device);
+
+  g_assert (!self->scan_ssm);
+  self->scan_rearm = FALSE;
+  /* Every armed scan must end with a reset, a re-armed one included: the reset
+   * that preceded it cleared the flag. */
+  self->needs_reset = TRUE;
+  self->scan_cancellable = g_cancellable_new ();
+  self->scan_ssm = fpi_ssm_new (FP_DEVICE (image_device), m_scan_state, M_SCAN_STATE_COUNT);
+  fpi_ssm_start (self->scan_ssm, m_scan_complete);
 }
 
 /************************** ImageDevice impl. *************************************/
@@ -664,16 +761,11 @@ dev_deactivate (FpImageDevice *dev)
 static void
 dev_change_state (FpImageDevice *dev, FpiImageDeviceState state)
 {
-  FpDeviceCs9711 *self = FPI_DEVICE_CS9711 (dev);
-
   if (state != FPI_IMAGE_DEVICE_STATE_AWAIT_FINGER_ON)
     return;
 
   /* Start a capture operation. */
-  g_assert (!self->scan_ssm);
-  self->scan_cancellable = g_cancellable_new ();
-  self->scan_ssm = fpi_ssm_new (FP_DEVICE (dev), m_scan_state, M_SCAN_STATE_COUNT);
-  fpi_ssm_start (self->scan_ssm, m_scan_complete);
+  cs9711_start_scan (dev);
 }
 
 static void

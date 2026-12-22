@@ -44,6 +44,8 @@ gboolean                 cs9711_init_should_drain    (gsize    actual_length,
 gboolean                 cs9711_init_should_resend   (const GError *error,
                                                       guint         drain_reads_done,
                                                       gboolean      already_resent);
+gboolean                 cs9711_scan_timeout_should_rearm (const GError *error,
+                                                           gboolean      deactivating);
 
 struct _FpDeviceCs9711
 {
@@ -56,6 +58,7 @@ struct _FpDeviceCs9711
   gboolean      needs_reset;
   gboolean      scan_resetting;
   gboolean      deactivating;
+  gboolean      scan_rearm;
   guint         init_drain_reads;
   gboolean      init_resent;
 

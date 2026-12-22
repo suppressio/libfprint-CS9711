@@ -69,6 +69,36 @@ test_init_should_resend (void)
   g_error_free (io);
 }
 
+static void
+test_scan_timeout_should_rearm (void)
+{
+  GError *timeout = g_error_new (G_USB_DEVICE_ERROR, G_USB_DEVICE_ERROR_TIMED_OUT,
+                                 "finger wait expired");
+  GError *cancelled = g_error_new_literal (G_IO_ERROR, G_IO_ERROR_CANCELLED, "cancelled");
+  GError *io = g_error_new (G_USB_DEVICE_ERROR, G_USB_DEVICE_ERROR_IO, "io");
+  GError *proto = g_error_new (FP_DEVICE_ERROR, FP_DEVICE_ERROR_DATA_INVALID, "proto");
+
+  /* The finger-wait read expired while the operation is still running:
+   * reset the reader and arm the scan again. */
+  g_assert_true (cs9711_scan_timeout_should_rearm (timeout, FALSE));
+
+  /* A deactivation always wins, even on a genuine timeout. */
+  g_assert_false (cs9711_scan_timeout_should_rearm (timeout, TRUE));
+
+  /* Cancellation and any other failure end the scan as before. */
+  g_assert_false (cs9711_scan_timeout_should_rearm (cancelled, FALSE));
+  g_assert_false (cs9711_scan_timeout_should_rearm (io, FALSE));
+  g_assert_false (cs9711_scan_timeout_should_rearm (proto, FALSE));
+
+  /* No error is not a timeout. */
+  g_assert_false (cs9711_scan_timeout_should_rearm (NULL, FALSE));
+
+  g_error_free (timeout);
+  g_error_free (cancelled);
+  g_error_free (io);
+  g_error_free (proto);
+}
+
 int
 main (int argc, char *argv[])
 {
@@ -76,6 +106,7 @@ main (int argc, char *argv[])
   g_test_add_func ("/cs9711/deactivate-action", test_deactivate_action);
   g_test_add_func ("/cs9711/init-should-drain", test_init_should_drain);
   g_test_add_func ("/cs9711/init-should-resend", test_init_should_resend);
+  g_test_add_func ("/cs9711/scan-timeout-should-rearm", test_scan_timeout_should_rearm);
 
   return g_test_run ();
 }

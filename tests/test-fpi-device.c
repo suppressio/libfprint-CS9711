@@ -165,6 +165,16 @@ make_fake_nbis_print (FpDevice *device)
 }
 
 static FpPrint *
+make_fake_sigfm_print (FpDevice *device)
+{
+  FpPrint *enrolled_print = fp_print_new (device);
+
+  fpi_print_set_type (enrolled_print, FPI_PRINT_SIGFM);
+
+  return enrolled_print;
+}
+
+static FpPrint *
 make_fake_nbis_print_filled (FpDevice *device,
                              gint     *xvals,
                              gint     *yvals,
@@ -3980,6 +3990,25 @@ test_fp_print_equal_nbis_empty (void)
 }
 
 static void
+test_fp_print_equal_sigfm (void)
+{
+  g_autoptr(FpDevice) device = g_object_new (FPI_TYPE_DEVICE_FAKE, NULL);
+  g_autoptr(FpPrint) print_a = NULL;
+  g_autoptr(FpPrint) print_b = NULL;
+
+  print_a = make_fake_sigfm_print (device);
+  print_b = make_fake_sigfm_print (device);
+
+  /* Without the SIGFM arm fp_print_equal() reached its "should not be
+   * reached" fallback and aborted the process (killed fprintd on every
+   * verify of a SIGFM driver). It must return FALSE and warn instead. */
+  g_test_expect_message ("libfprint-print", G_LOG_LEVEL_WARNING,
+                         "*fp_print_equal()*SIGFM*fpi_print_sigfm_match*");
+  g_assert_false (fp_print_equal (print_a, print_b));
+  g_test_assert_expected_messages ();
+}
+
+static void
 test_fp_print_equal_nbis_one_empty (void)
 {
   g_autoptr(FpDevice) device = g_object_new (FPI_TYPE_DEVICE_FAKE, NULL);
@@ -4195,6 +4224,7 @@ main (int argc, char *argv[])
   g_test_add_func ("/print/equal/same", test_fp_print_equal_same);
   g_test_add_func ("/print/equal/different", test_fp_print_equal_different);
   g_test_add_func ("/print/equal/nbis_empty", test_fp_print_equal_nbis_empty);
+  g_test_add_func ("/print/equal/sigfm", test_fp_print_equal_sigfm);
   g_test_add_func ("/print/equal/nbis_one_empty", test_fp_print_equal_nbis_one_empty);
   g_test_add_func ("/print/equal/nbis_equal", test_fp_print_equal_nbis_equal);
   g_test_add_func ("/print/equal/nbis_different", test_fp_print_equal_nbis_different);

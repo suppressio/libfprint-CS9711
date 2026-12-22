@@ -33,6 +33,10 @@ G_DEFINE_TYPE (FpDeviceCs9711, fpi_device_cs9711, FP_TYPE_IMAGE_DEVICE)
 #define CS9711_DEFAULT_WAIT_TIMEOUT 300
 #define CS9711_DEFAULT_RESET_SLEEP  250
 
+/* Minimum time between an image and the next scan. A rejected finger is still
+ * on the sensor when the retry starts and would use up another attempt. */
+#define CS9711_FINGER_LIFT_TIME 1500
+
 /* How long the finger-wait image read may stay pending before the scan is
  * reset and re-armed (see m_scan_capture_join). The reader firmware lets an
  * armed-but-ignored scan mode expire by itself: INIT still answers, but no
@@ -114,6 +118,21 @@ cs9711_scan_timeout_should_rearm (const GError *error,
     return FALSE;
 
   return g_error_matches (error, G_USB_DEVICE_ERROR, G_USB_DEVICE_ERROR_TIMED_OUT);
+}
+
+/** How long to wait before starting a scan, in ms. Times are monotonic, in us;
+ *  last_image is 0 when no image was read yet. */
+guint
+cs9711_scan_delay (gint64 now,
+                   gint64 last_image)
+{
+  gint64 left;
+
+  if (last_image == 0)
+    return CS9711_DEFAULT_RESET_SLEEP;
+
+  left = CS9711_FINGER_LIFT_TIME - (now - last_image) / 1000;
+  return CLAMP (left, CS9711_DEFAULT_RESET_SLEEP, CS9711_FINGER_LIFT_TIME);
 }
 
 /** Asynchroneous USB bulk write OUT helper, user_data of the callback is the command type.
@@ -555,7 +574,8 @@ m_scan_state (FpiSsm *ssm, FpDevice *_dev)
   switch (fpi_ssm_get_cur_state (ssm))
     {
     case M_SCAN_INIT_SLEEP:
-      fpi_ssm_next_state_delayed (ssm, CS9711_DEFAULT_RESET_SLEEP);
+      fpi_ssm_next_state_delayed (ssm, cs9711_scan_delay (g_get_monotonic_time (),
+                                                          self->last_image_time));
       break;
 
     case M_SCAN_START_CAPTURE:
@@ -578,6 +598,7 @@ m_scan_state (FpiSsm *ssm, FpDevice *_dev)
     case M_SCAN_IMAGE_COMPLETE:
       /* The post scan reset was sent */
       self->needs_reset = FALSE;
+      self->last_image_time = g_get_monotonic_time ();
       m_scan_submit_image (ssm, image_device);
       fpi_image_device_report_finger_status (image_device, FALSE);
       fpi_ssm_mark_completed (ssm);

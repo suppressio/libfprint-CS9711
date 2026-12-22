@@ -46,6 +46,8 @@ gboolean                 cs9711_init_should_resend   (const GError *error,
                                                       gboolean      already_resent);
 gboolean                 cs9711_scan_timeout_should_rearm (const GError *error,
                                                            gboolean      deactivating);
+guint                    cs9711_scan_delay           (gint64 now,
+                                                      gint64 last_image);
 
 struct _FpDeviceCs9711
 {
@@ -61,6 +63,7 @@ struct _FpDeviceCs9711
   gboolean      scan_rearm;
   guint         init_drain_reads;
   gboolean      init_resent;
+  gint64        last_image_time;
 
   unsigned char image_buffer[CS9711_FRAME_SIZE];
 };

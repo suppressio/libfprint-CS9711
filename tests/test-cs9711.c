@@ -99,6 +99,21 @@ test_scan_timeout_should_rearm (void)
   g_error_free (proto);
 }
 
+static void
+test_scan_delay (void)
+{
+  const gint64 s = G_USEC_PER_SEC;
+
+  /* First scan, or a finger read long ago: the usual short pause. */
+  g_assert_cmpuint (cs9711_scan_delay (100 * s, 0), ==, 250);
+  g_assert_cmpuint (cs9711_scan_delay (100 * s, 90 * s), ==, 250);
+
+  /* A finger was just read: leave time to lift it. */
+  g_assert_cmpuint (cs9711_scan_delay (100 * s, 100 * s), ==, 1500);
+  g_assert_cmpuint (cs9711_scan_delay (100 * s, 100 * s - s / 2), ==, 1000);
+  g_assert_cmpuint (cs9711_scan_delay (100 * s, 100 * s - 14 * s / 10), ==, 250);
+}
+
 int
 main (int argc, char *argv[])
 {
@@ -107,6 +122,7 @@ main (int argc, char *argv[])
   g_test_add_func ("/cs9711/init-should-drain", test_init_should_drain);
   g_test_add_func ("/cs9711/init-should-resend", test_init_should_resend);
   g_test_add_func ("/cs9711/scan-timeout-should-rearm", test_scan_timeout_should_rearm);
+  g_test_add_func ("/cs9711/scan-delay", test_scan_delay);
 
   return g_test_run ();
 }

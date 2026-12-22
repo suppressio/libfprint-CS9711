@@ -33,6 +33,12 @@ G_DEFINE_TYPE (FpDeviceCs9711, fpi_device_cs9711, FP_TYPE_IMAGE_DEVICE)
 #define CS9711_DEFAULT_WAIT_TIMEOUT 300
 #define CS9711_DEFAULT_RESET_SLEEP  250
 
+/* A stale image left queued on the bulk IN endpoint (e.g. after a cancelled
+ * scan, see m_scan_complete) is read where the 8-byte status reply is
+ * expected. An image is two blocks, CS9711_FP_RECV_LEN_1 then
+ * CS9711_FP_RECV_LEN_2 bytes: allow draining both before giving up. */
+#define CS9711_MAX_DRAIN_READS 2
+
 #define CS9711_SEND_ENDPOINT    0x01
 #define CS9711_RECEIVE_ENDPOINT 0x81
 
@@ -49,6 +55,42 @@ G_DEFINE_TYPE (FpDeviceCs9711, fpi_device_cs9711, FP_TYPE_IMAGE_DEVICE)
 
 
 /************************** GENERIC STUFF *************************************/
+
+/** Decide how dev_deactivate must proceed.
+ *  While the abort reset is in flight deactivation can only wait for it,
+ *  a running scan ssm must be stopped first, otherwise nothing is pending. */
+Cs9711DeactivateAction
+cs9711_deactivate_action (gboolean scan_resetting,
+                          gboolean scan_ssm_active)
+{
+  if (scan_resetting)
+    return CS9711_DEACTIVATE_WAIT_FOR_RESET;
+  if (scan_ssm_active)
+    return CS9711_DEACTIVATE_STOP_SCAN;
+  return CS9711_DEACTIVATE_COMPLETE;
+}
+
+/** Decide whether an unexpected init read is a block of a stale image that
+ *  can be drained, and whether drain attempts are left. */
+gboolean
+cs9711_init_should_drain (gsize actual_length,
+                          guint drain_reads_done)
+{
+  return (actual_length == CS9711_FP_RECV_LEN_1 ||
+          actual_length == CS9711_FP_RECV_LEN_2) &&
+         drain_reads_done < CS9711_MAX_DRAIN_READS;
+}
+
+/** Decide whether to send INIT again: the reader does not answer the one it
+ *  got while a stale image was still queued. Once per activation. */
+gboolean
+cs9711_init_should_resend (const GError *error,
+                           guint         drain_reads_done,
+                           gboolean      already_resent)
+{
+  return drain_reads_done > 0 && !already_resent &&
+         g_error_matches (error, G_USB_DEVICE_ERROR, G_USB_DEVICE_ERROR_TIMED_OUT);
+}
 
 /** Asynchroneous USB bulk write OUT helper, user_data of the callback is the command type.
  *  Synchronous transfers spin a nested main loop in GUsb and cannot be cancelled,
@@ -124,12 +166,23 @@ usb_read_in (FpDevice *dev,
 
 /************************** INIT SSM *************************************/
 
+enum {
+  M_INIT_STATE_SEND_INI_QUERY = 0,
+  M_INIT_STATE_RECOVER_READ_IGNORED,
+  M_INIT_STATE_RECOVER_SEND_RESET,
+  M_INIT_STATE_RECOVER_READ_IGNORED_RESET,
+  M_INIT_STATE_RECOVER_SEND_INIT,
+  M_INIT_STATE_RECEIVE_STATUS,
+  M_INIT_STATE_COUNT,
+};
+
 static void
 m_init_read_cb_check_expected (FpiUsbTransfer *transfer,
                                FpDevice       *dev,
                                gpointer        user_data_is_ignore_mismatch_if_non_null,
                                GError         *error)
 {
+  FpDeviceCs9711 *self = FPI_DEVICE_CS9711 (dev);
   const guint8 expected[] = CS9711_FP_CMD_STATE_RESULT_EXPECTED;
 
   g_assert(CS9711_FP_CMD_LEN_1 == sizeof(expected));
@@ -137,6 +190,15 @@ m_init_read_cb_check_expected (FpiUsbTransfer *transfer,
 
   if (error)
     {
+      if (cs9711_init_should_resend (error, self->init_drain_reads, self->init_resent))
+        {
+          fp_dbg ("No init reply after draining a stale image, sending init again");
+          g_error_free (error);
+          self->init_resent = TRUE;
+          fpi_ssm_jump_to_state (transfer->ssm, M_INIT_STATE_RECOVER_SEND_INIT);
+          return;
+        }
+
       fp_err ("Read failed: %s, aborting", error->message);
       fpi_ssm_mark_failed(transfer->ssm, error);
     }
@@ -145,6 +207,20 @@ m_init_read_cb_check_expected (FpiUsbTransfer *transfer,
       fp_dbg ("Read %lu of requested %lu", transfer->length, transfer->actual_length);
       if (transfer->actual_length != CS9711_FP_CMD_LEN_1)
         {
+          if (cs9711_init_should_drain (transfer->actual_length,
+                                        self->init_drain_reads))
+            {
+              self->init_drain_reads += 1;
+              fp_warn ("Stale %lu-byte image block left on the receive endpoint, draining",
+                       transfer->actual_length);
+              /* The stale data precedes the real status reply, read again. */
+              usb_read_in (dev, transfer->ssm, CS9711_FP_CMD_LEN_1, TRUE,
+                           CS9711_DEFAULT_WAIT_TIMEOUT, NULL,
+                           m_init_read_cb_check_expected,
+                           user_data_is_ignore_mismatch_if_non_null);
+              return;
+            }
+
           fp_err ("Error; expected %lu bytes but got %lu, failing", (gsize)CS9711_FP_CMD_LEN_1, transfer->actual_length);
           error = g_error_new (FP_DEVICE_ERROR, FP_DEVICE_ERROR_PROTO,
                                "Init: expected %lu bytes but got %lu",
@@ -164,16 +240,6 @@ m_init_read_cb_check_expected (FpiUsbTransfer *transfer,
         }
     }
 }
-
-enum {
-  M_INIT_STATE_SEND_INI_QUERY = 0,
-  M_INIT_STATE_RECOVER_READ_IGNORED,
-  M_INIT_STATE_RECOVER_SEND_RESET,
-  M_INIT_STATE_RECOVER_READ_IGNORED_RESET,
-  M_INIT_STATE_RECOVER_SEND_INIT,
-  M_INIT_STATE_RECEIVE_STATUS,
-  M_INIT_STATE_COUNT,
-};
 
 static void
 m_init_send_query_cb (FpiUsbTransfer *transfer,
@@ -241,9 +307,6 @@ m_init_state (FpiSsm *ssm, FpDevice *_dev)
     default:
       g_assert_not_reached ();
     }
-  // cs9711_proto_init (self);
-
-  // fpi_ssm_mark_completed (ssm);
 }
 
 static void
@@ -268,7 +331,7 @@ m_init_cancel_reset_cb (FpiUsbTransfer *transfer,
 
 /* Complete init sequential state machine */
 static void
-m_init_complete (FpiSsm *ssm, FpDevice *dev, GError *error) //TODO: done
+m_init_complete (FpiSsm *ssm, FpDevice *dev, GError *error)
 {
   FpDeviceCs9711 *self = FPI_DEVICE_CS9711 (dev);
 
@@ -359,7 +422,12 @@ m_scan_read_cb_bulk (FpiUsbTransfer *transfer,
 
   if (error)
     {
-      fp_err ("Read failed: %s, aborting", error->message);
+      /* A cancelled read is the expected way a scan ends during deactivation,
+       * do not spam the log with an error for it. */
+      if (g_error_matches (error, G_IO_ERROR, G_IO_ERROR_CANCELLED))
+        fp_dbg ("Scan read cancelled");
+      else
+        fp_err ("Read failed: %s, aborting", error->message);
     }
   else
     {
@@ -466,20 +534,6 @@ m_scan_state (FpiSsm *ssm, FpDevice *_dev)
     }
 }
 
-/************************** ImageDevice impl. *************************************/
-
-/* Activate device */
-static void
-dev_activate (FpImageDevice *dev)
-{
-  FpiSsm *ssm;
-
-  /* Start init ssm */
-  ssm = fpi_ssm_new (FP_DEVICE (dev), m_init_state, M_INIT_STATE_COUNT);
-  fpi_ssm_start (ssm, m_init_complete);
-}
-
-/* Complete scan sequential state machine */
 static void
 m_scan_finish (FpDevice *dev, GError *error)
 {
@@ -533,7 +587,9 @@ m_scan_complete (FpiSsm *ssm, FpDevice *dev, GError *error)
 
   /* A normal capture ends with the post scan reset. The reader stops sending
    * images if an aborted scan (or one stopped during the initial sleep) skips it,
-   * so send it here, not cancellable since the scan cancellable may have aborted it. */
+   * so send it here, not cancellable since the scan cancellable may have aborted it.
+   * Without this reset the sensor keeps scanning and the next activation reads
+   * the stale 8000-byte image packet where it expects the init status reply. */
   if (self->needs_reset)
     {
       self->scan_resetting = TRUE;
@@ -545,38 +601,63 @@ m_scan_complete (FpiSsm *ssm, FpDevice *dev, GError *error)
   m_scan_finish (dev, error);
 }
 
+/************************** ImageDevice impl. *************************************/
+
+/* Activate device */
+static void
+dev_activate (FpImageDevice *dev)
+{
+  FpDeviceCs9711 *self = FPI_DEVICE_CS9711 (dev);
+  FpiSsm *ssm;
+
+  self->init_drain_reads = 0;
+  self->init_resent = FALSE;
+
+  /* Start init ssm */
+  ssm = fpi_ssm_new (FP_DEVICE (dev), m_init_state, M_INIT_STATE_COUNT);
+  fpi_ssm_start (ssm, m_init_complete);
+}
+
 /* Deactivate device */
 static void
 dev_deactivate (FpImageDevice *dev)
 {
   FpDeviceCs9711 *self = FPI_DEVICE_CS9711 (dev);
 
-  if (self->scan_resetting)
+  switch (cs9711_deactivate_action (self->scan_resetting,
+                                    self->scan_ssm != NULL))
     {
+    case CS9711_DEACTIVATE_WAIT_FOR_RESET:
       /* m_scan_finish completes the deactivation once the reset is done */
       self->deactivating = TRUE;
-      return;
-    }
+      fp_dbg ("Waiting for pending abort reset before completing deactivation");
+      break;
 
-  if (!self->scan_ssm)
-    {
+    case CS9711_DEACTIVATE_COMPLETE:
       fpi_image_device_deactivate_complete (dev, NULL);
-      return;
-    }
+      break;
 
-  /* Report completion only once the scan has really stopped, otherwise it
-   * keeps talking to the device after libfprint considers it inactive. */
-  self->deactivating = TRUE;
-  if (fpi_ssm_get_cur_state (self->scan_ssm) == M_SCAN_INIT_SLEEP)
-    {
-      /* Nothing in flight yet, only the delayed state change */
-      fpi_ssm_cancel_delayed_state_change (self->scan_ssm);
-      fpi_ssm_mark_completed (self->scan_ssm);
-    }
-  else
-    {
-      /* A transfer is pending, its callback fails the ssm */
-      g_cancellable_cancel (self->scan_cancellable);
+    case CS9711_DEACTIVATE_STOP_SCAN:
+      /* Report completion only once the scan has really stopped, otherwise it
+       * keeps talking to the device after libfprint considers it inactive. */
+      self->deactivating = TRUE;
+      if (fpi_ssm_get_cur_state (self->scan_ssm) == M_SCAN_INIT_SLEEP)
+        {
+          /* Nothing in flight yet, only the delayed state change */
+          fp_dbg ("Stopping scan before it started");
+          fpi_ssm_cancel_delayed_state_change (self->scan_ssm);
+          fpi_ssm_mark_completed (self->scan_ssm);
+        }
+      else
+        {
+          /* A transfer is pending, its callback fails the ssm */
+          fp_dbg ("Cancelling pending scan read to complete deactivation");
+          g_cancellable_cancel (self->scan_cancellable);
+        }
+      break;
+
+    default:
+      g_assert_not_reached ();
     }
 }
 
@@ -589,6 +670,7 @@ dev_change_state (FpImageDevice *dev, FpiImageDeviceState state)
     return;
 
   /* Start a capture operation. */
+  g_assert (!self->scan_ssm);
   self->scan_cancellable = g_cancellable_new ();
   self->scan_ssm = fpi_ssm_new (FP_DEVICE (dev), m_scan_state, M_SCAN_STATE_COUNT);
   fpi_ssm_start (self->scan_ssm, m_scan_complete);

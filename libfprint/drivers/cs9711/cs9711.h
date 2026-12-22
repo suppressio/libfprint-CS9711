@@ -30,6 +30,21 @@
 
 #define CS9711_FRAME_SIZE (CS9711_WIDTH * CS9711_HEIGHT)
 
+typedef enum
+{
+  CS9711_DEACTIVATE_COMPLETE,
+  CS9711_DEACTIVATE_WAIT_FOR_RESET,
+  CS9711_DEACTIVATE_STOP_SCAN,
+} Cs9711DeactivateAction;
+
+Cs9711DeactivateAction   cs9711_deactivate_action    (gboolean scan_resetting,
+                                                      gboolean scan_ssm_active);
+gboolean                 cs9711_init_should_drain    (gsize    actual_length,
+                                                      guint    drain_reads_done);
+gboolean                 cs9711_init_should_resend   (const GError *error,
+                                                      guint         drain_reads_done,
+                                                      gboolean      already_resent);
+
 struct _FpDeviceCs9711
 {
   FpImageDevice parent;
@@ -41,6 +56,8 @@ struct _FpDeviceCs9711
   gboolean      needs_reset;
   gboolean      scan_resetting;
   gboolean      deactivating;
+  guint         init_drain_reads;
+  gboolean      init_resent;
 
   unsigned char image_buffer[CS9711_FRAME_SIZE];
 };
